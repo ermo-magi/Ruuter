@@ -17,10 +17,9 @@
 #![allow(clippy::field_reassign_with_default)]
 use axum::body::Body;
 use axum::http::Request;
-use futures::future::BoxFuture;
 use opentelemetry::trace::{SpanKind, Status, TracerProvider as _};
-use opentelemetry_sdk::export::trace::{ExportResult, SpanData, SpanExporter};
-use opentelemetry_sdk::trace::TracerProvider;
+use opentelemetry_sdk::error::OTelSdkResult;
+use opentelemetry_sdk::trace::{SdkTracerProvider, SpanData, SpanExporter};
 use ruuter_on_rust::observability;
 use ruuter_on_rust::testkit::harness::Harness;
 use std::collections::HashMap;
@@ -33,9 +32,9 @@ use tracing_subscriber::layer::SubscriberExt;
 struct Captured(Arc<Mutex<Vec<SpanData>>>);
 
 impl SpanExporter for Captured {
-    fn export(&mut self, batch: Vec<SpanData>) -> BoxFuture<'static, ExportResult> {
+    async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
         self.0.lock().unwrap().extend(batch);
-        Box::pin(async { Ok(()) })
+        Ok(())
     }
 }
 
@@ -73,10 +72,14 @@ fn build_harness(files: &[(&str, &str)]) -> (Harness, TempDir) {
 }
 
 /// Thread-local subscriber with an OTel layer exporting into `Captured`.
-fn otel_capture() -> (Captured, TracerProvider, tracing::subscriber::DefaultGuard) {
+fn otel_capture() -> (
+    Captured,
+    SdkTracerProvider,
+    tracing::subscriber::DefaultGuard,
+) {
     observability::set_otel_active_for_tests(true);
     let captured = Captured::default();
-    let provider = TracerProvider::builder()
+    let provider = SdkTracerProvider::builder()
         .with_simple_exporter(captured.clone())
         .build();
     let tracer = provider.tracer("test");
@@ -122,7 +125,7 @@ async fn request_span_continues_inbound_trace() {
     let (harness, _tmp) = build_harness(&[("svc/GET/ping.yml", OK)]);
     let (status, tp, xtid) = send(&harness, "/svc/ping", Some(INBOUND)).await;
     drop(guard);
-    provider.force_flush();
+    provider.force_flush().expect("flush");
     assert_eq!(status, 200);
 
     let spans = captured.request_spans();
@@ -157,7 +160,7 @@ async fn request_span_without_inbound_traceparent_matches_x_trace_id() {
     let (harness, _tmp) = build_harness(&[("svc/GET/ping.yml", OK)]);
     let (_, tp, xtid) = send(&harness, "/svc/ping", None).await;
     drop(guard);
-    provider.force_flush();
+    provider.force_flush().expect("flush");
 
     let spans = captured.request_spans();
     assert_eq!(spans.len(), 1);
@@ -177,7 +180,7 @@ async fn invalid_inbound_traceparent_starts_a_valid_root() {
     let (harness, _tmp) = build_harness(&[("svc/GET/ping.yml", OK)]);
     let (_, tp, xtid) = send(&harness, "/svc/ping", Some("garbage")).await;
     drop(guard);
-    provider.force_flush();
+    provider.force_flush().expect("flush");
     let spans = captured.request_spans();
     assert_eq!(spans.len(), 1);
     let ctx = &spans[0].span_context;
@@ -197,7 +200,7 @@ async fn server_error_sets_error_status_but_client_error_does_not() {
     let (h2, _t2) = build_harness(&[("svc/GET/fail.yml", FAIL)]);
     let (missing, _, _) = send(&h2, "/svc/nope", None).await;
     drop(guard);
-    provider.force_flush();
+    provider.force_flush().expect("flush");
     assert_eq!(status, 503);
     assert_eq!(missing, 404);
 
@@ -254,7 +257,7 @@ async fn exporter_and_resource_follow_otel_env_vars() {
     );
     let res = observability::otel_resource("my-gateway");
     let get = |k: &str| {
-        res.get(opentelemetry::Key::new(k.to_string()))
+        res.get(&opentelemetry::Key::new(k.to_string()))
             .map(|v| v.to_string())
     };
     assert_eq!(get("service.name").as_deref(), Some("my-gateway"));
@@ -266,14 +269,17 @@ async fn exporter_and_resource_follow_otel_env_vars() {
     );
     std::env::remove_var("OTEL_RESOURCE_ATTRIBUTES");
 
-    // gRPC over TLS builds (lazy channel, nothing is dialled here).
+    // gRPC is plaintext-only (tonic built without TLS), so an https:// gRPC
+    // endpoint is rejected when the exporter is built; the app then falls back
+    // to local logging (see `try_build_otel`).
     std::env::remove_var("OTEL_EXPORTER_OTLP_PROTOCOL");
     std::env::set_var(
         "OTEL_EXPORTER_OTLP_ENDPOINT",
         "https://collector.example:4317",
     );
-    observability::build_span_exporter("https://collector.example:4317")
-        .expect("https gRPC exporter builds");
+    let err = observability::build_span_exporter("https://collector.example:4317")
+        .expect_err("https gRPC exporter must be rejected without TLS support");
+    assert!(err.contains("TLS"), "unexpected error: {err}");
 
     // http/protobuf: POST <endpoint>/v1/traces with OTEL_EXPORTER_OTLP_HEADERS.
     let mut server = mockito::Server::new_async().await;
@@ -291,8 +297,8 @@ async fn exporter_and_resource_follow_otel_env_vars() {
         "authorization=Bearer%20s3cret",
     );
     let exporter = observability::build_span_exporter(&server.url()).expect("http exporter");
-    let provider = TracerProvider::builder()
-        .with_batch_exporter(exporter, opentelemetry_sdk::runtime::Tokio)
+    let provider = SdkTracerProvider::builder()
+        .with_batch_exporter(exporter)
         .build();
     {
         use opentelemetry::trace::{Span as _, Tracer as _};
@@ -306,9 +312,7 @@ async fn exporter_and_resource_follow_otel_env_vars() {
     })
     .await
     .unwrap();
-    for r in flushed {
-        r.expect("flush");
-    }
+    flushed.expect("flush");
     for key in [
         "OTEL_EXPORTER_OTLP_PROTOCOL",
         "OTEL_EXPORTER_OTLP_ENDPOINT",

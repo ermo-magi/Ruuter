@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **GHSA-w9wp-h8wv-79jx / CVE-2026-48504 — `opentelemetry_sdk` bumped to
+  0.32.1 (unbounded memory allocation in W3C Baggage propagation).**
+  The whole OpenTelemetry set moves together (`opentelemetry` 0.32,
+  `opentelemetry-otlp` 0.32, `tracing-opentelemetry` 0.33); bumping the SDK
+  alone (Dependabot #163) does not compile. Behaviour kept: OTLP/HTTP posts to
+  `<OTEL_EXPORTER_OTLP_ENDPOINT>/v1/traces` over the app's own `reqwest` 0.12
+  (blocking client, driven by the SDK's batch-processor thread); an `https://`
+  OTLP/gRPC endpoint is now rejected when the exporter is built (local logging
+  fallback) instead of failing on first export. `tower` now enables its
+  `util` feature explicitly (previously enabled only through tonic 0.12).
+- **RUSTSEC-2026-0709 — `rquickjs` bumped 0.7 to 0.15 (`rquickjs-sys` 0.7.0
+  vendored a quickjs-ng snapshot with known use-after-free bugs).** Only
+  exercised by the optional `scripting-quickjs` backend. No DSL-author facing
+  change: full 930-test QuickJS suite and 107-scenario `dsl-test` corpus pass
+  byte-identically on 0.15 (same counts as 0.7).
+
 ## [0.14.0-rc] - 2026-12-09
 
 ### Fixed
