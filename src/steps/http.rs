@@ -9,7 +9,6 @@ use reqwest::Method;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::time::Duration;
-use tracing::Instrument;
 
 pub struct HttpStepExecutor {
     step: HttpStep,
@@ -105,19 +104,31 @@ impl StepExecutor for HttpStepExecutor {
 
         // OTel CLIENT span for this call (a disabled no-op span when OTLP
         // export is off). Template = the author's literal URL, so neither
-        // constant values nor `${runtime}` values reach the span.
+        // constant values nor `${runtime}` values reach the span. `url` is
+        // only known to be that literal when the parser's #160 overlay set
+        // `url_resolved`; otherwise (step nested in a `do:` body, raw YAML
+        // not parseable, step built in code) it may hold substituted
+        // constants and no template is sent.
         let url_str = url.as_str().unwrap_or("").to_string();
+        let template = self
+            .step
+            .args
+            .url_resolved
+            .as_ref()
+            .map(|_| self.step.args.url.as_str());
         let client_span = crate::observability::http_client_span(
             method.as_str(),
             &url_str,
-            Some(self.step.args.url.as_str()),
+            template,
             context.traceparent(),
         );
 
         // Auto-forward traceparent unless the DSL already set one — every
         // Buerostack component participates in W3C tracecontext by default
         // (PATTERNS.md §4). With export on, the forwarded context is the
-        // CLIENT span's, so the callee nests under this call.
+        // CLIENT span's, so the callee nests under this call. The span is
+        // held, not entered: log lines during the call keep the request
+        // span (`trace_id`, `dsl.project`) as their current span.
         if !headers
             .keys()
             .any(|k| k.eq_ignore_ascii_case("traceparent"))
@@ -178,7 +189,6 @@ impl StepExecutor for HttpStepExecutor {
                 timeout,
                 self.step.args.content_type.as_deref(),
             )
-            .instrument(client_span.clone())
             .await
         {
             Ok(r) => r,

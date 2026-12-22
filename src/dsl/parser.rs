@@ -546,10 +546,13 @@ fn overlay_raw_expressions(dsl: &mut Dsl, raw_yaml: &IndexMap<String, YamlValue>
                 else {
                     continue;
                 };
-                if raw_url != hs.args.url {
-                    let resolved = std::mem::replace(&mut hs.args.url, raw_url.to_string());
-                    hs.args.url_resolved = Some(resolved);
-                }
+                // Always set `url_resolved`, also when no constant was
+                // substituted: `Some` tells the executor that `url` is the
+                // author's text and safe to show in a span name. Steps the
+                // overlay does not reach (nested `do:` bodies, raw YAML that
+                // does not parse) keep `None`.
+                let resolved = std::mem::replace(&mut hs.args.url, raw_url.to_string());
+                hs.args.url_resolved = Some(resolved);
             }
             DslStep::State(ss) => {
                 let Some(state_yaml) = step_yaml.get("state") else {

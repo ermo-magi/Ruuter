@@ -45,7 +45,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
-use tracing::Instrument;
 
 pub struct ParallelHttpStepExecutor {
     step: ParallelHttpStep,
@@ -236,7 +235,6 @@ impl StepExecutor for ParallelHttpStepExecutor {
                         timeout,
                         content_type.as_deref(),
                     )
-                    .instrument(client_span.clone())
                     .await;
                 match &response {
                     Ok(resp) => crate::observability::record_http_client_result(

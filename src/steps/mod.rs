@@ -592,8 +592,11 @@ pub struct HttpStep {
 pub struct HttpArgs {
     pub url: String,
     /// Issue #160 — post-substitution form of `url`, populated by the
-    /// parser only when `[#NAME]` / `#{NAME}` references were
-    /// substituted. Executor dispatches against this when present;
+    /// parser whenever its raw-form overlay reached this step (also
+    /// when nothing was substituted). `Some` therefore means `url` is
+    /// the author's text. The overlay walks top-level steps only, so a
+    /// step nested in a `do:` body keeps `None` and its `url` may be the
+    /// substituted form. Executor dispatches against this when present;
     /// `http_extras` always logs `url` (symbolic form). `#[serde(skip)]`
     /// so `/_/sources` round-trips emit author intent, not resolved
     /// URLs.

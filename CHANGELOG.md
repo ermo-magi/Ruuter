@@ -26,18 +26,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   conventions: `http.request.method`, `server.address`, `server.port`,
   `url.scheme`, `url.full`, `url.template`, `http.response.status_code`,
   `error.type`; 4xx, 5xx and transport failures set status Error.
-  Privacy: `url.full` stops at scheme, host and port; `url.template` is
-  the DSL's literal URL without query string, with `[#CONST]` and
-  `${expr}` unexpanded (the #160 raw form). `parallel_http` URLs have no
-  raw form, so those spans are named `<METHOD> <host>:<port>` and carry no
-  `url.template`.
+  Privacy: `url.full` stops at scheme, host and port (a host longer than
+  253 bytes is not exported); `url.template` is the DSL's literal URL
+  without `user:pass@` and query string, with `[#CONST]` and `${expr}`
+  unexpanded (the #160 raw form). The executor sends a template only when
+  the #160 parser overlay has confirmed that `url` is the author's text:
+  the overlay now sets `HttpArgs.url_resolved` for every top-level `http.*`
+  step it reaches, also when nothing was substituted. A span whose URL has
+  no confirmed raw form is named `<METHOD> <host>:<port>` and carries no
+  `url.template`: every `parallel_http` peer, every step nested in a `do:`
+  body (`iterate`, `detach`, `single_flight`; the overlay walks top-level
+  steps only), and an `http.*` step whose raw YAML does not parse (an
+  unquoted `url: [#CONST]/x` is not valid YAML before substitution).
   Behaviour with export ON: the `traceparent` a callee receives now names
   Ruuter's CLIENT span instead of its request span (same trace id, so
-  `X-Trace-Id` and log `trace_id` correlation is unchanged). A
-  `traceparent` set in the DSL's `headers:` is forwarded unchanged, as
-  before. With export OFF nothing changes: no span is created
-  (`Span::none()`), log output and the forwarded `traceparent` are
-  identical.
+  `X-Trace-Id` and log `trace_id` correlation is unchanged). The CLIENT
+  span is held, not entered: log lines written during the call keep the
+  request span as their current span, so text and JSON log output does
+  not change. A DSL run without a request (a trigger DSL fed by a
+  source) has no request span: each of its calls is a root CLIENT span in a trace of its
+  own, and the callee receives that span's `traceparent` where none was
+  sent before. A `traceparent` set in the DSL's `headers:` is forwarded
+  unchanged, as before. With export OFF nothing changes: no span is
+  created (`Span::none()`), log output and the forwarded `traceparent`
+  are identical.
+  New Rust public API (additive): `observability::http_client_span`,
+  `observability::record_http_client_result`,
+  `observability::url_template`.
   Migration: none.
 
   ```diff
