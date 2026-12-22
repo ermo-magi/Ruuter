@@ -802,7 +802,9 @@ async fn handle_request(State(router): State<Arc<DslRouter>>, mut request: Reque
         .await;
     if otel_active {
         let status = response.status().as_u16();
-        span_for_log.record("http.response.status_code", status);
+        // i64, not u16: tracing-opentelemetry has no `record_u64`, so an
+        // unsigned value is exported as its Debug string ("200").
+        span_for_log.record("http.response.status_code", i64::from(status));
         if status >= 500 {
             span_for_log.record("otel.status_code", "ERROR");
         }

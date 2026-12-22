@@ -221,6 +221,33 @@ async fn server_error_sets_error_status_but_client_error_does_not() {
     assert!(!matches!(not_found.status, Status::Error { .. }));
 }
 
+/// `http.response.status_code` is an OTel integer. Pre-fix the router
+/// recorded a `u16`; tracing-opentelemetry 0.28 has no `record_u64`, so the
+/// value went through `record_debug` and was exported as the string "200".
+#[tokio::test]
+async fn status_code_is_exported_as_an_integer() {
+    let (captured, provider, guard) = otel_capture();
+    let (harness, _tmp) = build_harness(&[("svc/GET/ok.yml", OK), ("svc/GET/fail.yml", FAIL)]);
+    for uri in ["/svc/ok", "/svc/fail", "/svc/missing"] {
+        send(&harness, uri, None).await;
+    }
+    drop(guard);
+    provider.force_flush().expect("flush");
+
+    let mut got: Vec<String> = captured
+        .request_spans()
+        .iter()
+        .filter_map(|s| {
+            s.attributes
+                .iter()
+                .find(|kv| kv.key.as_str() == "http.response.status_code")
+                .map(|kv| format!("{:?}", kv.value))
+        })
+        .collect();
+    got.sort();
+    assert_eq!(got, ["I64(200)", "I64(404)", "I64(503)"]);
+}
+
 /// Every env-var-driven check lives in this one test: env is process-global
 /// and the other tests in this binary run in parallel.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
