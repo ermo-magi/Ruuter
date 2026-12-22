@@ -29,7 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   +http.response.status_code: 503     (int)
   ```
 
-  Regression test: `tests/issue_otel_server_status_code_int.rs`.
+  Regression test: `tests/issue_otel_export.rs::status_code_is_exported_as_an_integer`.
 
 ## [0.14.0-rc] - 2026-12-09
 
