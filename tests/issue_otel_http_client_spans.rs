@@ -24,10 +24,9 @@ use axum::body::{to_bytes, Body};
 use axum::extract::Path as AxPath;
 use axum::http::{HeaderMap, Request, StatusCode};
 use axum::routing::get;
-use futures::future::BoxFuture;
 use opentelemetry::trace::{SpanKind, Status, TracerProvider as _};
-use opentelemetry_sdk::export::trace::{ExportResult, SpanData, SpanExporter};
-use opentelemetry_sdk::trace::TracerProvider;
+use opentelemetry_sdk::error::OTelSdkResult;
+use opentelemetry_sdk::trace::{SdkTracerProvider, SpanData, SpanExporter};
 use ruuter_on_rust::config::AppConfig;
 use ruuter_on_rust::observability;
 use ruuter_on_rust::testkit::harness::Harness;
@@ -45,9 +44,9 @@ use common::SharedBuf;
 struct Captured(Arc<Mutex<Vec<SpanData>>>);
 
 impl SpanExporter for Captured {
-    fn export(&mut self, batch: Vec<SpanData>) -> BoxFuture<'static, ExportResult> {
+    async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
         self.0.lock().unwrap().extend(batch);
-        Box::pin(async { Ok(()) })
+        Ok(())
     }
 }
 
@@ -92,10 +91,14 @@ fn exported_text(span: &SpanData) -> String {
     out
 }
 
-fn otel_capture() -> (Captured, TracerProvider, tracing::subscriber::DefaultGuard) {
+fn otel_capture() -> (
+    Captured,
+    SdkTracerProvider,
+    tracing::subscriber::DefaultGuard,
+) {
     observability::set_otel_active_for_tests(true);
     let captured = Captured::default();
-    let provider = TracerProvider::builder()
+    let provider = SdkTracerProvider::builder()
         .with_simple_exporter(captured.clone())
         .build();
     let tracer = provider.tracer("test");
@@ -223,7 +226,7 @@ async fn http_step_exports_a_client_span_and_forwards_its_context() {
     );
     let (status, body) = send(&harness, "/svc/call", Some(INBOUND)).await;
     drop(guard);
-    provider.force_flush();
+    provider.force_flush().expect("flush");
     assert_eq!(status, 200, "{body}");
 
     let servers = captured.by_kind(SpanKind::Server);
@@ -288,7 +291,7 @@ async fn runtime_values_in_the_path_stay_out_of_the_span() {
     );
     let (status, body) = send(&harness, "/svc/lookup?code=38001010000", None).await;
     drop(guard);
-    provider.force_flush();
+    provider.force_flush().expect("flush");
     assert_eq!(status, 200, "{body}");
 
     let clients = captured.by_kind(SpanKind::Client);
@@ -329,7 +332,7 @@ async fn upstream_errors_and_transport_failures_mark_the_client_span() {
         assert_eq!(status, 200, "{uri}: {body}");
     }
     drop(guard);
-    provider.force_flush();
+    provider.force_flush().expect("flush");
 
     let clients = captured.by_kind(SpanKind::Client);
     assert_eq!(clients.len(), 3, "{clients:?}");
@@ -372,7 +375,7 @@ async fn an_explicit_dsl_traceparent_is_forwarded_unchanged() {
     let (harness, _tmp) = build_harness(&[("svc/GET/own.yml", dsl)], &[]);
     let (status, body) = send(&harness, "/svc/own", Some(INBOUND)).await;
     drop(guard);
-    provider.force_flush();
+    provider.force_flush().expect("flush");
     assert_eq!(status, 200, "{body}");
     assert_eq!(echoed_traceparents(&body), vec![own.to_string()]);
     assert_eq!(captured.by_kind(SpanKind::Client).len(), 1);
@@ -408,7 +411,7 @@ reply:
     let (harness, _tmp) = build_harness(&[("svc/GET/fanout.yml", dsl)], &[]);
     let (status, body) = send(&harness, "/svc/fanout", Some(INBOUND)).await;
     drop(guard);
-    provider.force_flush();
+    provider.force_flush().expect("flush");
     assert_eq!(status, 200, "{body}");
 
     let server = &captured.by_kind(SpanKind::Server)[0];
@@ -454,14 +457,14 @@ reply:
     assert_eq!(status, 202);
     // The detached call finishes after the response.
     for _ in 0..50 {
-        provider.force_flush();
+        provider.force_flush().expect("flush");
         if !captured.by_kind(SpanKind::Client).is_empty() {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     drop(guard);
-    provider.force_flush();
+    provider.force_flush().expect("flush");
 
     let server = &captured.by_kind(SpanKind::Server)[0];
     let clients = captured.by_kind(SpanKind::Client);
@@ -548,14 +551,14 @@ reply:
     assert_eq!(send(&harness, "/svc/det", Some(INBOUND)).await.0, 202);
     assert_eq!(send(&harness, "/svc/iter", Some(INBOUND)).await.0, 200);
     for _ in 0..50 {
-        provider.force_flush();
+        provider.force_flush().expect("flush");
         if captured.by_kind(SpanKind::Client).len() >= 2 {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     drop(guard);
-    provider.force_flush();
+    provider.force_flush().expect("flush");
 
     let clients = captured.by_kind(SpanKind::Client);
     assert_eq!(clients.len(), 2, "{clients:?}");
@@ -583,7 +586,7 @@ async fn a_url_without_a_raw_form_is_not_exported_as_template() {
     );
     let (status, body) = send(&harness, "/svc/unq", None).await;
     drop(guard);
-    provider.force_flush();
+    provider.force_flush().expect("flush");
     assert_eq!(status, 200, "{body}");
 
     let clients = captured.by_kind(SpanKind::Client);
@@ -611,7 +614,7 @@ async fn literal_userinfo_is_stripped_from_the_span() {
     );
     let (status, body) = send(&harness, "/svc/cred", None).await;
     drop(guard);
-    provider.force_flush();
+    provider.force_flush().expect("flush");
     assert_eq!(status, 200, "{body}");
 
     let clients = captured.by_kind(SpanKind::Client);
@@ -633,7 +636,7 @@ async fn an_oversized_host_is_not_exported() {
     let span = observability::http_client_span("GET", &url, None, Some(INBOUND));
     drop(span);
     drop(guard);
-    provider.force_flush();
+    provider.force_flush().expect("flush");
 
     let clients = captured.by_kind(SpanKind::Client);
     assert_eq!(clients.len(), 1);
@@ -649,7 +652,7 @@ async fn an_oversized_host_is_not_exported() {
 async fn log_lines_during_the_call_keep_the_request_span() {
     observability::set_otel_active_for_tests(true);
     let captured = Captured::default();
-    let provider = TracerProvider::builder()
+    let provider = SdkTracerProvider::builder()
         .with_simple_exporter(captured.clone())
         .build();
     let buf = SharedBuf::new();
@@ -675,7 +678,7 @@ async fn log_lines_during_the_call_keep_the_request_span() {
     );
     let (status, _) = send(&harness, "/svc/down", Some(INBOUND)).await;
     drop(guard);
-    provider.force_flush();
+    provider.force_flush().expect("flush");
     assert_eq!(status, 200);
     assert_eq!(captured.by_kind(SpanKind::Client).len(), 1);
 
