@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **OTLP export: the SERVER span's `http.response.status_code` is an
+  integer again, not a string.** Pre-fix: `src/router/mod.rs` recorded
+  the response status as a `u16`. tracing-opentelemetry 0.28 implements
+  no `record_u64` on its span-attribute visitor, so the value fell
+  through to `record_debug` and was exported as the string `"200"`. The
+  OTel HTTP semantic conventions define the attribute as an int. Some
+  translators parse the string back (Elastic's `apm-data` does for
+  transactions), but numeric range queries and type-checking consumers
+  see a string, and the CLIENT spans of the same trace carry an int.
+  Post-fix: the router records `i64::from(status)`, exported as
+  `Value::I64`. With export OFF the field is never recorded; nothing
+  changes there.
+  Migration: none for Ruuter users. A backend query that matched the
+  string form (`"500"`) must match the number.
+
+  ```diff
+  -http.response.status_code: "503"   (string)
+  +http.response.status_code: 503     (int)
+  ```
+
+  Regression test: `tests/issue_otel_server_status_code_int.rs`.
+
 ## [0.14.0-rc] - 2026-12-09
 
 ### Fixed
