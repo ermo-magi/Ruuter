@@ -181,6 +181,127 @@ pub fn set_parent_from_traceparent(span: &tracing::Span, traceparent: &str) {
     }
 }
 
+/// Byte cap for the `url.template` attribute and the CLIENT span name.
+const URL_TEMPLATE_MAX_BYTES: usize = 256;
+
+/// CLIENT span for one outbound DSL call (`http.*` step or one
+/// `parallel_http` peer). Returns [`tracing::Span::none`] when OTLP export
+/// is off, so log output and the propagated `traceparent` stay exactly as
+/// they were.
+///
+/// - `method`: HTTP method of the call.
+/// - `resolved_url`: the URL the request goes to. Only its scheme, host and
+///   port are exported (`url.full`, `url.scheme`, `server.address`,
+///   `server.port`): the path and query of a DSL URL can carry runtime
+///   values such as personal codes or tokens.
+/// - `template`: the DSL author's literal URL (`[#CONST]` and `${expr}`
+///   unexpanded). Exported without query string or fragment as
+///   `url.template` and used in the span name (`POST [#RESQL]/get-user`).
+///   `None` names the span after the destination (`POST resql:8082`).
+/// - `parent_traceparent`: the request's W3C `traceparent`. The span is
+///   parented on it explicitly, so calls made from detached or spawned
+///   work still land in the request's trace.
+pub fn http_client_span(
+    method: &str,
+    resolved_url: &str,
+    template: Option<&str>,
+    parent_traceparent: Option<&str>,
+) -> tracing::Span {
+    if !otel_active() {
+        return tracing::Span::none();
+    }
+    let destination = url::Url::parse(resolved_url).ok().and_then(|u| {
+        let host = u.host_str()?.to_string();
+        Some((u.scheme().to_string(), host, u.port_or_known_default()))
+    });
+    let authority = destination.as_ref().map(|(_, host, port)| match port {
+        Some(p) => format!("{host}:{p}"),
+        None => host.clone(),
+    });
+    let template = template.map(url_template);
+    let target = template
+        .clone()
+        .or_else(|| authority.clone())
+        .unwrap_or_else(|| "<unparsed-url>".to_string());
+    let span = tracing::info_span!(
+        "http_client",
+        otel.name = %format!("{method} {target}"),
+        otel.kind = "client",
+        otel.status_code = tracing::field::Empty,
+        http.request.method = %method,
+        url.full = tracing::field::Empty,
+        url.scheme = tracing::field::Empty,
+        url.template = tracing::field::Empty,
+        server.address = tracing::field::Empty,
+        server.port = tracing::field::Empty,
+        http.response.status_code = tracing::field::Empty,
+        error.type = tracing::field::Empty,
+    );
+    if let Some(t) = template.as_deref() {
+        span.record("url.template", t);
+    }
+    if let (Some((scheme, host, port)), Some(authority)) = (destination, authority) {
+        span.record("url.full", format!("{scheme}://{authority}").as_str());
+        span.record("url.scheme", scheme.as_str());
+        span.record("server.address", host.as_str());
+        if let Some(p) = port {
+            span.record("server.port", i64::from(p));
+        }
+    }
+    if let Some(tp) = parent_traceparent {
+        set_parent_from_traceparent(&span, tp);
+    }
+    span
+}
+
+/// Record the outcome of an outbound call on a span from
+/// [`http_client_span`]. `transport_error` is the short kind the HTTP
+/// client reports when no response arrived (`timeout`, `connect`, …); it
+/// becomes `error.type`. A 4xx or 5xx status is an error on a CLIENT span.
+/// No-op on a disabled span.
+pub fn record_http_client_result(span: &tracing::Span, status: u16, transport_error: Option<&str>) {
+    if span.is_disabled() {
+        return;
+    }
+    if let Some(kind) = transport_error {
+        span.record("error.type", kind);
+        span.record("otel.status_code", "ERROR");
+        return;
+    }
+    span.record("http.response.status_code", i64::from(status));
+    if status >= 400 {
+        span.record("error.type", status.to_string().as_str());
+        span.record("otel.status_code", "ERROR");
+    }
+}
+
+/// `url.template` value: the literal DSL URL up to its query string, CR/LF
+/// stripped and capped. A `?` inside a `${...}` expression (a JS ternary) is
+/// not a query separator. `#` is kept: it is part of `[#CONST]` / `#{CONST}`.
+pub fn url_template(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut depth = 0usize;
+    let mut end = raw.len();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                depth += 1;
+                i += 1;
+            }
+            b'{' if depth > 0 => depth += 1,
+            b'}' if depth > 0 => depth -= 1,
+            b'?' if depth == 0 => {
+                end = i;
+                break;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    crate::logging::cap_and_sanitize(&raw[..end], URL_TEMPLATE_MAX_BYTES)
+}
+
 /// The `traceparent` of `span` itself (`00-<trace>-<span>-<flags>`), or
 /// `None` when no OTel layer is installed for it.
 pub fn traceparent_of(span: &tracing::Span) -> Option<String> {

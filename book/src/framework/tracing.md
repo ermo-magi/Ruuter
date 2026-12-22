@@ -60,7 +60,17 @@ One SERVER span per request, named `HTTP <METHOD> /<path>`:
 - status: Error for 5xx responses; 4xx is not an error;
 - log events emitted during the request become span events with the same fields as the log line.
 
-With export on, the `traceparent` Ruuter propagates (DSL context, `http` steps, response header) is the request span's own context: the trace id is the same as the inbound one, the span id is Ruuter's. Downstream services therefore nest under Ruuter's span, and `X-Trace-Id`, the log `trace_id` and the exported trace id are equal. Without export, the inbound `traceparent` is propagated and echoed verbatim, as before.
+One CLIENT span per outbound call: every `http.*` step and every `parallel_http` peer.
+
+- parent: the request span (also for calls made from `detach:` work, which runs after the request);
+- name: `<METHOD> <url.template>` for `http.*` steps, e.g. `POST [#RESQL]/ljvis/get-user`; `<METHOD> <host>:<port>` for `parallel_http` peers;
+- attributes: `http.request.method`, `server.address`, `server.port`, `url.scheme`, `url.full`, `url.template` (`http.*` only), `http.response.status_code`, `error.type`;
+- status: Error for 4xx and 5xx responses and for transport failures (`error.type` is the status code or the failure kind, such as `connect` or `timeout`);
+- duration: the upstream call only. For `parallel_http` it starts when the peer gets its concurrency permit.
+
+Privacy: `url.full` carries only scheme, host and port, because the path and query of a DSL URL can hold runtime values. `url.template` is the URL as written in the DSL, without its query string: `[#CONST]` and `${expr}` stay unexpanded, so neither constant values nor runtime values are exported. `parallel_http` URLs are not kept in symbolic form, so those spans have no `url.template`.
+
+With export on, the `traceparent` Ruuter propagates on the response and in the DSL context is the request span's own context: the trace id is the same as the inbound one, the span id is Ruuter's. An outbound call forwards its CLIENT span's context instead, so the callee nests under the call and an APM service map can draw the edge from Ruuter to the callee. `X-Trace-Id`, the log `trace_id` and the exported trace id stay equal. A `traceparent` the DSL sets in `headers:` is still sent unchanged. Without export, no CLIENT span exists and the inbound `traceparent` is propagated and echoed verbatim, as before.
 
 ## Traceparent format
 

@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **OTLP export: one CLIENT span per outbound DSL call (`http.*` steps
+  and every `parallel_http` peer).** Pre-fix: with
+  `OTEL_EXPORTER_OTLP_ENDPOINT` set, Ruuter exported only the SERVER span
+  of the inbound request, and an outbound call forwarded the request
+  span's `traceparent`. A callee's span therefore hung directly under the
+  request: the trace waterfall showed it, but the call's own latency,
+  status and transport failures were not recorded, and an APM service map
+  had no edge from Ruuter to the callee (Elastic APM and others derive
+  edges from CLIENT spans).
+  Post-fix: `src/steps/http.rs` and `src/steps/parallel_http.rs` wrap the
+  upstream request in a CLIENT span from
+  `observability::http_client_span`, parented on the request's
+  `traceparent` (so `detach:` work lands in the request's trace too), and
+  forward that span's context. Attributes follow the HTTP client semantic
+  conventions: `http.request.method`, `server.address`, `server.port`,
+  `url.scheme`, `url.full`, `url.template`, `http.response.status_code`,
+  `error.type`; 4xx, 5xx and transport failures set status Error.
+  Privacy: `url.full` stops at scheme, host and port; `url.template` is
+  the DSL's literal URL without query string, with `[#CONST]` and
+  `${expr}` unexpanded (the #160 raw form). `parallel_http` URLs have no
+  raw form, so those spans are named `<METHOD> <host>:<port>` and carry no
+  `url.template`.
+  Behaviour with export ON: the `traceparent` a callee receives now names
+  Ruuter's CLIENT span instead of its request span (same trace id, so
+  `X-Trace-Id` and log `trace_id` correlation is unchanged). A
+  `traceparent` set in the DSL's `headers:` is forwarded unchanged, as
+  before. With export OFF nothing changes: no span is created
+  (`Span::none()`), log output and the forwarded `traceparent` are
+  identical.
+  Migration: none.
+
+  ```diff
+   # callee receives (export on)
+  -traceparent: 00-<trace>-<request span id>-01
+  +traceparent: 00-<trace>-<client span id>-01
+  ```
+
+  Regression tests: `tests/issue_otel_http_client_spans.rs`.
+
 ## [0.14.0-rc] - 2026-12-09
 
 ### Fixed

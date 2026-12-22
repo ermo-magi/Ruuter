@@ -9,6 +9,7 @@ use reqwest::Method;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::time::Duration;
+use tracing::Instrument;
 
 pub struct HttpStepExecutor {
     step: HttpStep,
@@ -102,15 +103,29 @@ impl StepExecutor for HttpStepExecutor {
         )?
         .unwrap_or_default();
 
+        // OTel CLIENT span for this call (a disabled no-op span when OTLP
+        // export is off). Template = the author's literal URL, so neither
+        // constant values nor `${runtime}` values reach the span.
+        let url_str = url.as_str().unwrap_or("").to_string();
+        let client_span = crate::observability::http_client_span(
+            method.as_str(),
+            &url_str,
+            Some(self.step.args.url.as_str()),
+            context.traceparent(),
+        );
+
         // Auto-forward traceparent unless the DSL already set one — every
         // Buerostack component participates in W3C tracecontext by default
-        // (PATTERNS.md §4).
+        // (PATTERNS.md §4). With export on, the forwarded context is the
+        // CLIENT span's, so the callee nests under this call.
         if !headers
             .keys()
             .any(|k| k.eq_ignore_ascii_case("traceparent"))
         {
-            if let Some(tp) = context.traceparent() {
-                headers.insert("traceparent".to_string(), Value::String(tp.to_string()));
+            let tp = crate::observability::traceparent_of(&client_span)
+                .or_else(|| context.traceparent().map(String::from));
+            if let Some(tp) = tp {
+                headers.insert("traceparent".to_string(), Value::String(tp));
             }
         }
         let headers = if headers.is_empty() {
@@ -127,7 +142,6 @@ impl StepExecutor for HttpStepExecutor {
         // `display_response_content`. Java-parity fields
         // (Java Ruuter emitted these into MDC).
         let logging = self.engine.as_ref().map(|e| e.logging());
-        let url_str = url.as_str().unwrap_or("").to_string();
 
         if let Some(cfg) = logging.as_deref() {
             if cfg.display_request_content {
@@ -153,7 +167,7 @@ impl StepExecutor for HttpStepExecutor {
         // Audit finding 11 — thread the DSL's `content_type:` into the
         // transport so it can pick JSON / plaintext / formdata /
         // multipart / dynamicBody / json_override behaviour.
-        let response = self
+        let response = match self
             .http_client
             .request_with_ct(
                 method.clone(),
@@ -164,7 +178,23 @@ impl StepExecutor for HttpStepExecutor {
                 timeout,
                 self.step.args.content_type.as_deref(),
             )
-            .await?;
+            .instrument(client_span.clone())
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                crate::observability::record_http_client_result(&client_span, 0, Some("request"));
+                return Err(e);
+            }
+        };
+        crate::observability::record_http_client_result(
+            &client_span,
+            response.status,
+            response.error.as_deref(),
+        );
+        // End the span here: its duration is the upstream call, not the
+        // error routing or default-exception DSL that may follow.
+        drop(client_span);
 
         if let Some(cfg) = logging.as_deref() {
             if cfg.display_response_content {
