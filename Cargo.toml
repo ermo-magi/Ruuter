@@ -10,20 +10,21 @@ repository = "https://github.com/turnerrainer/Ruuter"
 [dependencies]
 axum = { version = "0.7", features = ["ws"] }
 tokio = { version = "1", features = ["full"] }
-tower = "0.4"
+tower = { version = "0.4", features = ["util"] }
 tower-http = { version = "0.5", features = ["cors", "timeout", "trace"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_yaml_ng = "0.10"
-reqwest = { version = "0.12", features = ["json", "multipart", "stream"] }
+reqwest = { version = "0.12", features = ["json", "multipart", "stream", "blocking"] }
 boa_engine = { version = "0.20", optional = true }
 config = "0.14"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-opentelemetry = "0.27"
-opentelemetry_sdk = { version = "0.27", features = ["rt-tokio"] }
-opentelemetry-otlp = { version = "0.27", features = ["grpc-tonic", "http-proto", "reqwest-client"] }
-tracing-opentelemetry = "0.28"
+opentelemetry = "0.32"
+opentelemetry_sdk = { version = "0.32", features = ["rt-tokio"] }
+opentelemetry-otlp = { version = "0.32", default-features = false, features = ["trace", "grpc-tonic", "http-proto"] }
+opentelemetry-http = { version = "0.32", default-features = false }
+tracing-opentelemetry = "0.33"
 anyhow = "1.0"
 thiserror = "2.0"
 async-trait = "0.1"
@@ -42,7 +43,7 @@ indexmap = { version = "2.5", features = ["serde"] }
 tokio-tungstenite = { version = "0.24", features = ["native-tls", "url"] }
 url = "2.5"
 rand = "0.8"
-rquickjs = { version = "0.7", optional = true, features = ["parallel", "futures"] }
+rquickjs = { version = "0.15", optional = true, features = ["parallel", "futures"] }
 sha2 = "0.10"
 # Audit finding 11 — inbound multipart/form-data parser (Java parity).
 multer = "3"

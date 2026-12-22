@@ -31,9 +31,7 @@ use opentelemetry::propagation::TextMapPropagator;
 use opentelemetry::trace::{TraceContextExt, TracerProvider as _};
 use opentelemetry::KeyValue;
 use opentelemetry_otlp::{WithExportConfig, WithHttpConfig};
-use opentelemetry_sdk::{
-    propagation::TraceContextPropagator, runtime::Tokio, trace::TracerProvider, Resource,
-};
+use opentelemetry_sdk::{propagation::TraceContextPropagator, trace::SdkTracerProvider, Resource};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
@@ -107,19 +105,70 @@ pub fn otlp_transport_from_env() -> OtlpTransport {
 /// `OTEL_RESOURCE_ATTRIBUTES` via the env detector) merged with
 /// `service.name` / `service.version` from this process, which win.
 pub fn otel_resource(service_name: &str) -> Resource {
-    Resource::default().merge(&Resource::new(vec![
-        KeyValue::new("service.name", service_name.to_string()),
-        KeyValue::new("service.version", env!("CARGO_PKG_VERSION")),
-    ]))
+    Resource::builder()
+        .with_attributes(vec![
+            KeyValue::new("service.name", service_name.to_string()),
+            KeyValue::new("service.version", env!("CARGO_PKG_VERSION")),
+        ])
+        .build()
+}
+
+/// OTLP/HTTP transport on the app's own `reqwest` 0.12 (same TLS stack as the
+/// DSL HTTP steps), so opentelemetry-otlp's bundled reqwest 0.13 and its extra
+/// TLS/root-cert crates stay out of the tree.
+///
+/// Blocking on purpose: the default batch span processor exports from a plain
+/// background thread with no tokio reactor, so an async client cannot be used.
+#[derive(Debug)]
+struct BlockingReqwestClient(reqwest::blocking::Client);
+
+#[async_trait::async_trait]
+impl opentelemetry_http::HttpClient for BlockingReqwestClient {
+    async fn send_bytes(
+        &self,
+        request: http::Request<bytes::Bytes>,
+    ) -> Result<http::Response<bytes::Bytes>, opentelemetry_http::HttpError> {
+        let mut response = self.0.execute(request.try_into()?)?.error_for_status()?;
+        let headers = std::mem::take(response.headers_mut());
+        let mut out = http::Response::builder()
+            .status(response.status())
+            .body(response.bytes()?)?;
+        *out.headers_mut() = headers;
+        Ok(out)
+    }
+}
+
+/// Build the blocking client on a plain thread: `reqwest::blocking` must not
+/// be created (or dropped) inside an async context.
+fn blocking_http_client() -> Result<BlockingReqwestClient, String> {
+    std::thread::spawn(|| {
+        reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+    })
+    .join()
+    .map_err(|_| "http client thread panicked".to_string())?
+    .map(BlockingReqwestClient)
+    .map_err(|e| e.to_string())
+}
+
+/// OTLP/HTTP traces URL for a base endpoint (`OTEL_EXPORTER_OTLP_ENDPOINT`
+/// semantics): `<endpoint>/v1/traces`. opentelemetry-otlp >= 0.28 uses an
+/// endpoint passed to `with_endpoint` verbatim, so the signal path is
+/// appended here.
+fn http_traces_url(endpoint: &str) -> String {
+    format!("{}/v1/traces", endpoint.trim_end_matches('/'))
 }
 
 /// Build the OTLP span exporter for `endpoint` with the transport from
 /// [`otlp_transport_from_env`].
 ///
-/// TLS is provided by OTLP/HTTP, which reuses the `reqwest` client and its
-/// TLS stack; the gRPC exporter is plaintext (tonic is built without TLS
-/// to keep `rustls-pemfile` out of the tree). An `https://` endpoint with
-/// gRPC therefore warns once and is expected to fail on export.
+/// TLS is provided by OTLP/HTTP (opentelemetry-otlp's blocking `reqwest`
+/// client with rustls; the default batch span processor cannot drive an async
+/// client). The gRPC exporter is plaintext (tonic is built without TLS to keep
+/// `rustls-pemfile` out of the tree). An `https://` endpoint with gRPC warns
+/// and the exporter build then fails; `try_build_otel` falls back to local
+/// logging.
 pub fn build_span_exporter(endpoint: &str) -> Result<opentelemetry_otlp::SpanExporter, String> {
     // Endpoint, OTEL_EXPORTER_OTLP_HEADERS and OTEL_EXPORTER_OTLP_TIMEOUT are
     // read by opentelemetry-otlp itself; header values are never logged here.
@@ -140,8 +189,8 @@ pub fn build_span_exporter(endpoint: &str) -> Result<opentelemetry_otlp::SpanExp
         OtlpTransport::HttpProtobuf => opentelemetry_otlp::SpanExporter::builder()
             .with_http()
             .with_protocol(opentelemetry_otlp::Protocol::HttpBinary)
-            .with_endpoint(endpoint)
-            .with_http_client(reqwest::Client::new())
+            .with_endpoint(http_traces_url(endpoint))
+            .with_http_client(blocking_http_client()?)
             .build()
             .map_err(|e| e.to_string()),
     }
@@ -150,7 +199,7 @@ pub fn build_span_exporter(endpoint: &str) -> Result<opentelemetry_otlp::SpanExp
 /// Try to build the OTLP exporter and pipeline. Returns `None` on
 /// error (falls back to local logging). Kept in its own fn so the
 /// two format branches can share it.
-fn try_build_otel(endpoint: &str) -> Option<TracerProvider> {
+fn try_build_otel(endpoint: &str) -> Option<SdkTracerProvider> {
     opentelemetry::global::set_text_map_propagator(TraceContextPropagator::new());
     let service_name =
         std::env::var("OTEL_SERVICE_NAME").unwrap_or_else(|_| SERVICE_NAME_DEFAULT.to_string());
@@ -162,8 +211,8 @@ fn try_build_otel(endpoint: &str) -> Option<TracerProvider> {
             );
         })
         .ok()?;
-    let provider = TracerProvider::builder()
-        .with_batch_exporter(exporter, Tokio)
+    let provider = SdkTracerProvider::builder()
+        .with_batch_exporter(exporter)
         .with_resource(otel_resource(&service_name))
         .build();
     OTEL_ACTIVE.store(true, Ordering::Relaxed);
@@ -177,7 +226,8 @@ pub fn set_parent_from_traceparent(span: &tracing::Span, traceparent: &str) {
     carrier.insert("traceparent".to_string(), traceparent.to_string());
     let cx = TraceContextPropagator::new().extract(&carrier);
     if cx.span().span_context().is_valid() {
-        span.set_parent(cx);
+        // Err only means the span is disabled/dropped; it stays a root span.
+        let _ = span.set_parent(cx);
     }
 }
 
@@ -225,10 +275,10 @@ where
 }
 
 /// Initialize tracing. Called from main.rs AFTER config load so the
-/// format toggle is honoured. Returns `Some(TracerProvider)` if OTLP
+/// format toggle is honoured. Returns `Some(SdkTracerProvider)` if OTLP
 /// export was wired (caller keeps it alive and shuts it down on exit);
 /// `None` if only the local subscriber was installed.
-pub fn init(config: &AppConfig) -> Option<TracerProvider> {
+pub fn init(config: &AppConfig) -> Option<SdkTracerProvider> {
     let format = resolve_format(config.logging.format);
     let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
     let endpoint = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
@@ -239,7 +289,7 @@ pub fn init(config: &AppConfig) -> Option<TracerProvider> {
     // trait bound the current tracing-subscriber release doesn't
     // provide. Small code duplication is cheaper than a downstream
     // helper trait.
-    let provider: Option<TracerProvider> = match (&format, endpoint.as_deref()) {
+    let provider: Option<SdkTracerProvider> = match (&format, endpoint.as_deref()) {
         (LogFormat::Text, Some(url)) => {
             let provider = try_build_otel(url);
             if let Some(ref p) = provider {
@@ -345,7 +395,7 @@ pub fn init(config: &AppConfig) -> Option<TracerProvider> {
 }
 
 /// Best-effort tracer shutdown. Flush pending spans before exit.
-pub fn shutdown(provider: Option<TracerProvider>) {
+pub fn shutdown(provider: Option<SdkTracerProvider>) {
     if let Some(p) = provider {
         let _ = p.shutdown();
     }
